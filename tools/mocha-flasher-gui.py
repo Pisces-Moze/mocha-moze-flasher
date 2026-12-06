@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from queue import Empty, Queue
 import importlib
+import json
 import os
 import shutil
 import sys
@@ -130,8 +131,17 @@ class App:
         if not (image/'bundle.json').is_file():
             messagebox.showerror('找不到镜像', '请先完整解压镜像包，然后选择包含 bundle.json 的 image 目录。')
             return
-        if write and not messagebox.askokcancel('确认清除数据', '这会清除平板 APP、UDA 和 cache。确认已备份个人文件，并准备开始刷写。', default='cancel'):
-            return
+        if write:
+            try:
+                candidate = json.loads((image/'bundle.json').read_text(encoding='utf-8')).get('release_state') != 'verified'
+            except (OSError, ValueError, AttributeError) as error:
+                messagebox.showerror('无法读取镜像信息', str(error))
+                return
+            prompt = '这会清除平板 APP、UDA 和 cache。请确认已备份个人文件。'
+            if candidate:
+                prompt = '这是尚未完成启动验收的候选镜像。即使写入和回读通过，系统也可能无法启动。\n\n' + prompt
+            if not messagebox.askokcancel('确认清除数据', prompt, default='cancel'):
+                return
         self.image.set(str(image))
         self.busy = True
         self.bar.configure(value=0)
@@ -221,7 +231,7 @@ class App:
         if success:
             self.bar.configure(value=100)
             self.status.set('刷写和回读校验完成' if write else '连接和镜像检查通过')
-            self.hint.set('已发出关机指令。等平板关机后，拔掉 USB，再按电源键正常开机。默认账户和密码均为 mocha。' if write else '备份个人文件后，点击「开始刷写」。')
+            self.hint.set('已发出关机指令。等平板关机后拔掉 USB，再按电源键冷启动，检查能否进入桌面。默认账户和密码均为 mocha。' if write else '备份个人文件后，点击「开始刷写」。')
         else:
             self.status.set('操作未完成')
             self.hint.set('请看下方最后几行日志。若已开始写入，保持 USB 连接，以便从当前阶段恢复。' if write else '检查 Fastboot 驱动、数据线和镜像目录，再试一次。')

@@ -137,7 +137,7 @@ class RecoveryStateTests(unittest.TestCase):
                     self.assertTrue((recovery/name).is_file(),name)
                 command=transport.reconnect_command()
                 self.assertIn(str(recovery/'install-key'),command)
-                self.assertIn(str(recovery/'known_hosts'),command)
+                self.assertIn((recovery/'known_hosts').as_posix(),command)
                 self.assertNotIn(str(work),command)
                 for name in ('RECOVERY.txt','reconnect.sh','reconnect.ps1'):
                     self.assertNotIn(PRIVATE.decode(),(recovery/name).read_text(encoding='utf-8-sig'))

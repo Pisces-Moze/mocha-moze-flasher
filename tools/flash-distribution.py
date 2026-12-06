@@ -170,9 +170,17 @@ class Transport:
         return shlex.join(self.ssh)
 
     def reconnect_command_windows(self):
-        # PowerShell literals preserve %, &, $, quotes and spaces. Windows CRT
-        # quoting (list2cmdline) alone does not protect against cmd expansion.
-        return '& '+' '.join("'"+str(arg).replace("'","''")+"'" for arg in self.ssh)
+        # Pass an explicit Windows command line. Windows PowerShell's legacy
+        # native argument handling removes the quotes OpenSSH needs inside -o.
+        executable="'"+str(self.ssh[0]).replace("'","''")+"'"
+        arguments="'"+subprocess.list2cmdline(self.ssh[1:]).replace("'","''")+"'"
+        return (
+            "$mochaSsh = New-Object System.Diagnostics.ProcessStartInfo; "
+            "$mochaSsh.UseShellExecute = $false; "
+            "$mochaSsh.FileName = "+executable+"; $mochaSsh.Arguments = "+arguments+"; "
+            "$mochaProcess = [System.Diagnostics.Process]::Start($mochaSsh); "
+            "$mochaProcess.WaitForExit(); $global:LASTEXITCODE = $mochaProcess.ExitCode"
+        )
 
     def reconnect_command(self):
         return self.reconnect_command_windows() if os.name=='nt' else self.reconnect_command_posix()
@@ -325,16 +333,22 @@ class Transport:
                     'regulator_ignore_unused','cpuidle.off=1'):
             self.oem('setenv bootargs ${bootargs} '+arg)
         self.oem(f'bootm 80007fc0 88000000:{personalized.stat().st_size:x} 8c000000',disconnect=True)
+        print('Waiting for the RAM system on USB SSH (172.31.124.2:22).',flush=True)
         for attempt in range(24):
             try:
                 self.remote('test -f /etc/mocha-distribution-ram',timeout=5)
                 self.ram_ready=True;self._write_state('ram-session');return
-            except (RuntimeError,subprocess.TimeoutExpired):
+            except (RuntimeError,subprocess.TimeoutExpired) as error:
+                last_error=error
                 if attempt==3 and os.name=='nt':
                     from windows_usb import repair_usb
                     repair_usb('rndis')
                 time.sleep(2)
-        raise RuntimeError('RAM USB SSH unavailable; do not format or reboot blindly')
+        raise RuntimeError(
+            'RAM USB SSH unavailable; no partition writes were attempted. '
+            'Check for a host USB network interface with 172.31.124.1/24. '
+            'Last SSH result: '+str(last_error)
+        ) from None
 
     def remote(self,command,timeout=45):return output(self.ssh+[command],timeout)
 
@@ -514,7 +528,8 @@ def main(argv=None):
             else:report_setup_failure(recovery,folder)
             raise
         transport.success()
-        print('Installed and verified. Power-off requested. After shutdown, unplug USB and press Power to boot (user: mocha, password: mocha).')
+        print('Storage write and readback verified. This session did not test booting the installed system.')
+        print('Power-off requested. After shutdown, unplug USB and cold boot. After the desktop appears, sign in with mocha / mocha.')
 
 
 if __name__=='__main__':main()
