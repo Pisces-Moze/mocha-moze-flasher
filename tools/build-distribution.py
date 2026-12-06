@@ -178,7 +178,7 @@ def finish_candidate(a,repo,output,raw_sha,data_bytes):
                         ('installer.cpio.gz',a.installer),('LNX.img',a.lnx)]:
         shutil.copy2(source,image/name)
     files={path.name:{'bytes':path.stat().st_size,'sha256':digest(path)} for path in image.iterdir()}
-    manifest={'schema':1,'version':a.version,'device':'xiaomi-mocha-16gb','app_bytes':3*1024**3,
+    manifest={'schema':1,'version':a.version,'device':'xiaomi-mocha','app_bytes':3*1024**3,
         'release_state':'candidate','app_raw_sha256':raw_sha,'files':files,
         'wifi_board_data':'target-capture-v1',
         'data_source_bytes':data_bytes,'data_expanded_base_bytes':expanded_base,

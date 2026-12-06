@@ -27,6 +27,19 @@ DATA_MOUNT=Path('/mnt/mocha-install-data')
 WIFI_CAPTURE=Path('/run/mocha-install-wifi')
 DATA_SAFETY_BYTES=256*1024**2
 MAX_DATA_BYTES=16*1024**3
+DUAL_APP_SECTORS = 640 * 1024**2 // 512
+DUAL_STOCK = [
+    (26, 'APP', 524288, DUAL_APP_SECTORS),
+    (27, 'AP1', 1835008, DUAL_APP_SECTORS),
+    *layout.OLD[2:],
+]
+# Keep the stock AP1 extent intact, align the following partitions at 1 MiB.
+DUAL_TARGET = [
+    layout.NEW[0],
+    (27, 'AP1', 6815744, DUAL_APP_SECTORS),
+    (28, 'CAC', 8126464, 786432),
+    (29, 'UDA', 8912896, 0),
+]
 
 
 def validate_expanded_bytes(value):
@@ -71,16 +84,23 @@ def target_layout(parts, last_usable):
            for left,right in zip(ordered,ordered[1:])):
         raise RuntimeError('Overlapping GPT partitions; no writes made')
     bounds=[(p['number'],p['name'],p['start'],p['sectors']) for p in parts[-4:]]
-    for geometry in (layout.OLD, layout.NEW):
-        number,name,start,_=geometry[-1]
-        if bounds==geometry[:-1]+[(number,name,start,last_usable-start+1)]:
+    def fit_uda(geometry):
+        number, name, start, _ = geometry[-1]
+        return geometry[:-1] + [(number, name, start, last_usable-start+1)]
+
+    for source, expected in (
+        (layout.OLD, layout.NEW), (layout.NEW, layout.NEW),
+        (DUAL_STOCK, DUAL_TARGET), (DUAL_TARGET, DUAL_TARGET),
+    ):
+        if bounds == fit_uda(source):
+            target = fit_uda(expected)
             break
     else:
-        raise RuntimeError('Unsupported GPT layout; no writes made')
-    number,name,start,_=layout.NEW[-1]
-    if last_usable-start+1<1024**3//512:
+        geometries = ', '.join(f'{name}={start}+{count}' for _, name, start, count in bounds)
+        raise RuntimeError('Unsupported GPT layout; no writes made ('+geometries+')')
+    if target[-1][3] < 1024**3//512:
         raise RuntimeError('Insufficient space for a 3 GiB APP and UDA')
-    return layout.NEW[:-1]+[(number,name,start,last_usable-start+1)]
+    return target
 
 
 def plan():
@@ -101,7 +121,8 @@ def plan():
         raise RuntimeError('Unexpected LNX geometry')
     if any(p['start']+p['sectors']>524288 for p in parts if p['number']<=25):
         raise RuntimeError('Protected partitions overlap the target system')
-    return {'cid':cid,'disk_bytes':disk_bytes,'gpt_sha256':layout.digest(table),
+    emmc = Path('/sys/class/block/mmcblk0/device/name').read_text().strip()
+    return {'cid':cid,'emmc':emmc,'disk_bytes':disk_bytes,'gpt_sha256':layout.digest(table),
             'partitions':parts,'target':target,'app_bytes':3*1024**3}
 
 
@@ -160,6 +181,16 @@ def prepare(args):
         raise RuntimeError('Device identity/GPT/erase acknowledgement mismatch')
     if STATE.exists():raise RuntimeError('Install state already exists; inspect before retry')
     captured_wifi(current)
+    target_ap1 = current['target'][1]
+    move_ap1 = target_ap1[3] == DUAL_APP_SECTORS and any(
+        part['number'] == 27 and part['start'] != target_ap1[2] for part in current['partitions']
+    )
+    if move_ap1:
+        if not re.fullmatch('[a-f0-9]{64}', args.ap1_sha256 or ''):
+            raise RuntimeError('Verified PC backup of AP1 required before relocation')
+        with open(DISK+'p27', 'rb') as source:
+            if hashlib.file_digest(source, 'sha256').hexdigest() != args.ap1_sha256:
+                raise RuntimeError('AP1 no longer matches its PC backup')
     STATE.write_text(json.dumps({'phase':'preparing','cid':args.cid,'source_gpt_sha256':current['gpt_sha256']}))
     writable()
     try:
@@ -170,6 +201,15 @@ def prepare(args):
             revised=layout.replace_bounds(table,headers[0][1][12],current['target'])
             changed=revised!=table
             if changed:
+                if move_ap1:
+                    ap1 = next(part for part in current['partitions'] if part['number']==27)
+                    if (ap1['number'], ap1['start'], ap1['sectors']) != (27, 1835008, DUAL_APP_SECTORS):
+                        raise RuntimeError('Unexpected source AP1 extent')
+                    # The new extent occupies old UDA space. Keep the original AP1
+                    # readable until its copy passes readback and both GPTs commit.
+                    layout.move_backwards(disk, ap1['start']*512, target_ap1[2]*512,
+                                          ap1['sectors']*512, lambda *_: None)
+                    print('STOCK_AP1_RELOCATED_AND_VERIFIED', flush=True)
                 for index in (1,0):
                     sector,fields=headers[index]
                     layout.write_at(disk,fields[10]*512,revised)
@@ -185,7 +225,7 @@ def prepare(args):
         # APP is restored as an exact 3 GiB ext4 image in the next phase.
         for number,label in ((28,'mocha-cache'),(29,'mocha-data')):
             run('mkfs.ext4','-F','-L',label,'-O','^64bit,^metadata_csum,^orphan_file',DISK+'p'+str(number))
-        if changed:
+        if changed and current['target'][1][3] != DUAL_APP_SECTORS:
             with open(DISK+'p27','r+b',buffering=0) as disk:
                 layout.write_at(disk,0,b'\0'*(9009*512));os.fsync(disk.fileno())
         state=json.loads(STATE.read_text())
@@ -328,6 +368,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('action',choices=('plan','capture-wifi','prepare','write-app','restore-data','finalize'))
     p.add_argument('--cid');p.add_argument('--gpt-sha256');p.add_argument('--erase')
+    p.add_argument('--ap1-sha256')
     p.add_argument('--sha256');p.add_argument('--bytes',type=int);p.add_argument('--expanded-bytes',type=int)
     a=p.parse_args()
     if a.action in ('write-app','restore-data','finalize'):

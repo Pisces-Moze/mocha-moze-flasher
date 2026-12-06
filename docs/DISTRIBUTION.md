@@ -24,8 +24,25 @@ r8 候选镜像中，内置左右扬声器默认 0 dB（ALSA 255），保留功�
 ## RAM USB 与冷启动排查
 
 - Fastboot 传输和 CRC 通过后，平板会切换成 USB 网卡。若 SSH 超时，先检查主机是否看到了该网卡。Linux 可用 ip -br link 和 ip route get 172.31.124.2 确认路由走平板网卡；若未自动获得地址，给该 USB 网卡配置 172.31.124.1/24，再用只读探测复测。保存最后一条 SSH 错误和 USB 枚举日志，勿分享会话私钥。
-- 如果只读探测拒绝 640 MiB APP + 640 MiB AP1 的原厂布局，请保留原分区表。现有安装路径会把 AP1 缩到 9009 扇区，无法保留原 640 MiB 分区的内容。该布局仍需单独的迁移和冷启动验收。
+- 新版维护镜像识别官方布局中的 640 MiB APP + 640 MiB AP1 变体。刷机前在电脑保存并校验完整 AP1，设备核对原分区与备份哈希后才搬移 AP1，保持其大小及数据。旧预览 ZIP 没有这一处理。其他布局被拒绝时，保留原分区表。
 - 回读通过表示安装文件已写入。若冷启动停在 MOCHA_DIAG_STAGE_7 附近，保留备份和屏幕上首条异常及调用栈。最后一条 regulator 提示无法单独确定出错驱动。
+
+## Windows 单文件安装器
+
+新版 Windows x64 EXE 内置 Fastboot、OpenSSH 客户端与 Ed25519 密钥生成器、依赖 DLL 及原签名的 Xiaomi Fastboot 包。运行 EXE 时允许 UAC，Windows 仍会按本机签名策略验证驱动。RAM USB 网络用 Windows 自带的 RNDIS 驱动。镜像文件按原方式放在 EXE 旁的 image 目录。旧整合包的 EXE 与 _internal 目录应成套使用。
+
+在 Windows x64 上用 Python 和 PyInstaller 构建。输入为已解压的 Android platform-tools、微软的 Win32-OpenSSH x64 包与含原始 INF、CAT 及文件目录的小米驱动包。第三方文件直接打包，保留许可与通知。
+
+    python tools/build-flasher-exe.py --platform-tools C:\platform-tools --openssh C:\deps\OpenSSH-Win64 --usb-drivers C:\deps\xiaomi-usb --output dist
+
+管理员终端中可运行 EXE 并传入 --toolchain-report 加一个 JSON 输出路径，核对内嵌工具版本与密钥生成，无需连接平板。
+
+## eMMC 与硬件适用范围
+
+- 目标固定为小米平板 1 A0101（Tegra K1，Fastboot product=mocha）。[上游板级资料](https://lists.u-boot-project.org/pipermail/u-boot/2024-December/575966.html)记载 16 GB 与 64 GB 原厂规格。
+- 安装器按真实 eMMC 扇区和主备 GPT 规划。APP 固定 3 GiB，UDA 使用其余可用空间，兼容正常布局和已知 640 MiB 双槽布局。16/32/64 GB 级几何均有离线测试，32 GB 按换料或改装容量处理。新双槽迁移及较大容量实际冷启动尚待验证。
+- 更换 eMMC 不要求复用参考机器的 CID 或芯片型号。仍要求 512 字节扇区、受支持的 GPT、原厂可用引导及目标机自己的 Wi-Fi 板级数据。
+- 存储容量不能确定触屏、面板、摄像头、无线芯片或内存改装。当前 r8 设备树覆盖已验收的 Sharp 双 DSI 和 Atmel maXTouch 等硬件；Synaptics 等未确认批次和 3 GB 改装应使用各自的设备树、内核及匹配模块，待实机辨识和验收。小米平板 2 等不同平台不属于本镜像范围。
 
 ## 构建与验收
 

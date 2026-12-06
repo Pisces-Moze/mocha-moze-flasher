@@ -145,6 +145,48 @@ class ArchiveTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'Unsupported GPT layout'):
                 ram.target_layout(parts,last)
 
+    def test_dual_stock_gpt_preserves_ap1_and_fits_across_capacities(self):
+        ram=load('distribution_ram_dual_geometry','distribution-ram.py')
+        prefix=[(number,'protected',4096+number,1) for number in range(1,26)]
+        for last in (30773247,61067263,122146815):
+            with self.subTest(last=last):
+                stock=ram.DUAL_STOCK[:-1]+[(29,'UDA',3932160,last-3932160+1)]
+                def partitions(tail):
+                    return [dict(number=n,name=name,start=start,sectors=count)
+                            for n,name,start,count in prefix+tail]
+                target=ram.target_layout(partitions(stock),last)
+                self.assertEqual(target[:3], [
+                    (26,'APP',524288,6291456),
+                    (27,'AP1',6815744,1310720),
+                    (28,'CAC',8126464,786432),
+                ])
+                self.assertEqual(target[-1],(29,'UDA',8912896,last-8912896+1))
+                self.assertEqual(ram.target_layout(partitions(target),last),target)
+                mismatch=partitions(stock)
+                mismatch[26]['sectors']-=1
+                with self.assertRaisesRegex(RuntimeError,'Unsupported GPT layout'):
+                    ram.target_layout(mismatch,last)
+
+    def test_ap1_relocation_requires_verified_pc_backup(self):
+        ram=load('distribution_ram_ap1_backup','distribution-ram.py')
+        target=ram.DUAL_TARGET
+        args=mock.Mock(erase='ERASE_APP_UDA',cid='cid',gpt_sha256='sha',ap1_sha256=None)
+        plan={'cid':'cid','gpt_sha256':'sha','target':target,
+              'partitions':[{'number':27,'start':1835008,'sectors':1310720}]}
+        with mock.patch.object(ram,'plan',return_value=plan), \
+             mock.patch.object(ram,'STATE',mock.Mock(exists=mock.Mock(return_value=False))), \
+             mock.patch.object(ram,'captured_wifi'), mock.patch.object(ram,'writable') as writable:
+            with self.assertRaisesRegex(RuntimeError,'Verified PC backup of AP1 required'):
+                ram.prepare(args)
+            writable.assert_not_called()
+
+    def test_fastboot_identifies_only_mocha(self):
+        flash=load('flash_product','flash-distribution.py')
+        for output in ('product: mocha', '(bootloader) product: mocha\nFinished.'):
+            self.assertTrue(flash.is_mocha(output))
+        for output in ('product: mocha2', 'product: latte', 'Product mocha not found'):
+            self.assertFalse(flash.is_mocha(output))
+
     def test_missing_build_tools_fail_before_subprocess(self):
         builder=load('build_distribution_preflight','build-distribution.py')
         with mock.patch.object(builder.shutil,'which',return_value=None), \
