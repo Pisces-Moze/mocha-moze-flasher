@@ -144,6 +144,11 @@ def output(args,timeout=30):
     return process.stdout+process.stderr
 
 
+def is_mocha(output):
+    return bool(re.search(r'^\s*(?:\(bootloader\)\s*)?product:\s*mocha\s*$', output,
+                          flags=re.MULTILINE | re.IGNORECASE))
+
+
 class Transport:
     def __init__(self,a,work,recovery):
         self.a=a;self.work=work;self.serial=None;self.ram_ready=False
@@ -160,7 +165,17 @@ class Transport:
         # OpenSSH parses -o values as config directives, so quote the path
         # inside the argument as well as passing it separately to subprocess.
         known_hosts_option=f'UserKnownHostsFile="{self.known_hosts.as_posix()}"'
-        self.ssh=[a.ssh,'-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','ConnectTimeout=8',
+        ssh = a.ssh
+        if getattr(sys, 'frozen', False):
+            # A one-file EXE removes its extracted tools when it exits.
+            # Keep the client available for the saved RAM recovery command.
+            client_dir = self.recovery / 'openssh'
+            source = Path(ssh).parent
+            client_dir.mkdir()
+            for item in [Path(ssh), *source.glob('*.dll'), *source.glob('*.txt')]:
+                shutil.copy2(item, client_dir / item.name)
+            ssh = str(client_dir / Path(ssh).name)
+        self.ssh=[ssh,'-F','none','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','ConnectTimeout=8',
             '-o','ServerAliveInterval=5','-o','ServerAliveCountMax=3',
             '-o','StrictHostKeyChecking=accept-new','-o',known_hosts_option,
             '-i',str(self.key),'root@172.31.124.2']
@@ -299,12 +314,12 @@ class Transport:
         else:
             if getattr(self.a,'resume_loader',False):
                 raise RuntimeError('Expected the already started RAM U-Boot')
-            if 'mocha' not in self.fb('getvar','product').lower():
+            if not is_mocha(self.fb('getvar','product')):
                 raise RuntimeError('Factory product is not mocha')
             self.fb('boot',str(root/'loader.img'),timeout=60)
             print('RAM loader sent. Waiting for its Fastboot USB interface.',flush=True)
             self.wait_ram_fastboot()
-        if 'mocha' not in self.fb('getvar','product').lower():raise RuntimeError('RAM product mismatch')
+        if not is_mocha(self.fb('getvar','product')):raise RuntimeError('RAM product mismatch')
         # The loader must stay in the read-only diagnostics profile, not autoboot.
         environment=self.oem('printenv bootcmd')
         if 'Mocha RAM USB diagnostics' not in environment or 'fastboot usb 0' not in environment:
@@ -389,13 +404,20 @@ class Transport:
         reads=[('primary-gpt.bin','dd if=/dev/mmcblk0 bs=512 count=4096'),
                ('secondary-gpt.bin',f'dd if=/dev/mmcblk0 bs=512 skip={tail_start} count=4096'),
                ('LNX-before.img','cat /dev/mmcblk0p22')]
+        ap1 = next((part for part in plan.get('partitions', []) if part['number'] == 27), None)
+        if ap1 and ap1['sectors'] > 9009 and ap1['start'] != plan['target'][1][2]:
+            print('Saving stock AP1 before relocation...', flush=True)
+            reads.append(('AP1-before.img', 'cat /dev/mmcblk0p27'))
         for name,command in reads:
+            timeout = 900 if name == 'AP1-before.img' else 90
             with (folder/name).open('xb') as target:
-                process=subprocess.run(self.ssh+[command],stdout=target,stderr=subprocess.PIPE,timeout=90,
+                process=subprocess.run(self.ssh+[command],stdout=target,stderr=subprocess.PIPE,timeout=timeout,
                                        creationflags=NO_WINDOW)
             if process.returncode:raise RuntimeError('PC backup transfer failed')
+            if name == 'AP1-before.img' and (folder/name).stat().st_size != ap1['sectors']*512:
+                raise RuntimeError('Stock AP1 backup size mismatch')
             actual=digest(folder/name)
-            expected=self.remote(command+' 2>/dev/null | sha256sum').split()[0]
+            expected=self.remote(command+' 2>/dev/null | sha256sum', timeout=timeout).split()[0]
             if actual!=expected:raise RuntimeError('PC backup readback mismatch')
         (folder/'SHA256SUMS').write_text(''.join(digest(folder/name)+'  '+name+'\n' for name,_ in reads))
 
@@ -479,6 +501,8 @@ def main(argv=None):
             print('MOCHA_STAGE backup',flush=True)
             plan=json.loads(transport.remote(transport.endpoint('plan')))
             target=dict((name,count) for _,name,_,count in plan['target'])
+            print(f"Detected eMMC {plan.get('emmc', 'unknown')}, {plan['disk_bytes']/1024**3:.2f} GiB. "
+                  f"Target APP: 3 GiB, UDA: {target['UDA']*512/1024**3:.2f} GiB.", flush=True)
             required=manifest['files']['DATA.tar.xz']['bytes']+manifest['data_expanded_bytes']+256*1024**2
             if target['UDA']*512*7//8<required:
                 raise RuntimeError('Target UDA cannot hold this bundle')
@@ -488,8 +512,11 @@ def main(argv=None):
                 print(transport.remote(transport.endpoint('capture-wifi'),timeout=90),flush=True)
                 transport.backup_wifi(folder)
             print('MOCHA_STAGE prepare',flush=True)
+            ap1_backup = folder/'AP1-before.img'
+            ap1_args = ['--ap1-sha256', digest(ap1_backup)] if ap1_backup.is_file() else []
             print(transport.remote(transport.endpoint('prepare','--cid',plan['cid'],
-                '--gpt-sha256',plan['gpt_sha256'],'--erase','ERASE_APP_UDA'),timeout=180))
+                '--gpt-sha256',plan['gpt_sha256'],'--erase','ERASE_APP_UDA',*ap1_args),
+                timeout=900 if ap1_args else 180))
             print('MOCHA_STAGE app',flush=True)
             stop=threading.Event()
             def report_app_progress():

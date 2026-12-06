@@ -26,7 +26,7 @@
 
 - `main` 展示当前推荐下载的 r8 整合包。r8 固定发布标签为 `source-candidate-20261121-r8`，发布包和校验文件成对使用。
 - 历史版本在独立维护分支保留，可从 [r6 维护分支](https://github.com/Pisces-Moze/mocha-moze-flasher/tree/release/r6) 查阅对应说明。
-- 下方是源码构建与验证入口。源码构建使用 `sources.lock.json` 的固定提交，当前流程尚未确认可从零复现 r8 发布包。
+- 下方是源码构建与验证入口。单文件 EXE 和扩展 GPT 适配的验证范围见 [发行说明](docs/DISTRIBUTION.md)。源码构建使用 `sources.lock.json` 的固定提交，当前流程尚未确认可从零复现 r8 发布包。
 
 ## 自动源码准备（开发阶段）
 

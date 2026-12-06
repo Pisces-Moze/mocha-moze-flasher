@@ -7,8 +7,10 @@ from queue import Empty, Queue
 import importlib
 import json
 import os
+import subprocess
 import shutil
 import sys
+import tempfile
 import threading
 import traceback
 import tkinter as tk
@@ -158,13 +160,7 @@ class App:
         output = Output(self.events)
         with redirect_stdout(output), redirect_stderr(output):
             try:
-                embedded = Path(getattr(sys, '_MEIPASS', Path(__file__).parent))/'platform-tools'/'fastboot.exe'
-                fastboot = str(embedded) if embedded.is_file() else shutil.which('fastboot')
-                for name in ('ssh', 'ssh-keygen'):
-                    if not shutil.which(name):
-                        raise RuntimeError('未找到 Windows OpenSSH 客户端工具 ' + name)
-                if not fastboot:
-                    raise RuntimeError('未找到 fastboot')
+                fastboot, ssh, ssh_keygen = installer_tools()
                 if not write:
                     from windows_usb import repair_usb
                     rows = installer.output([fastboot, 'devices'], timeout=8).strip().splitlines()
@@ -174,10 +170,11 @@ class App:
                     if len(rows) != 1:
                         raise RuntimeError('请只连接一台处于原厂或 RAM Fastboot 的小米平板 1。')
                     product = installer.output([fastboot, '-s', rows[0].split()[0], 'getvar', 'product'], timeout=10)
-                    if 'mocha' not in product.lower():
+                    if not installer.is_mocha(product):
                         raise RuntimeError('当前设备型号无法确认为 Mocha。')
                     print('已通过 Fastboot 识别 Mocha。')
-                args = [str(image), '--allow-candidate', '--fastboot', fastboot]
+                args = [str(image), '--allow-candidate', '--fastboot', fastboot,
+                        '--ssh', ssh, '--ssh-keygen', ssh_keygen]
                 if write:
                     print('备份目录：'+str(backup))
                     args += ['--install', '--erase', 'APP_UDA', '--backup', str(backup)]
@@ -237,7 +234,40 @@ class App:
             self.hint.set('请看下方最后几行日志。若已开始写入，保持 USB 连接，以便从当前阶段恢复。' if write else '检查 Fastboot 驱动、数据线和镜像目录，再试一次。')
 
 
+def installer_tools():
+    bundled = Path(getattr(sys, '_MEIPASS', Path(__file__).parent))
+    paths = []
+    for folder, name in (('platform-tools', 'fastboot'), ('openssh', 'ssh'), ('openssh', 'ssh-keygen')):
+        embedded = bundled / folder / (name + '.exe')
+        resolved = str(embedded) if getattr(sys, 'frozen', False) else shutil.which(name)
+        if not resolved or not Path(resolved).is_file():
+            raise RuntimeError('缺少刷机工具 ' + name)
+        paths.append(resolved)
+    return paths
+
+
+def report_toolchain(path):
+    fastboot, ssh, ssh_keygen = installer_tools()
+    bundled_drivers = Path(sys._MEIPASS) / 'usb-drivers' if getattr(sys, 'frozen', False) else None
+    with tempfile.TemporaryDirectory() as directory:
+        key = Path(directory) / 'probe'
+        subprocess.run([ssh_keygen, '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                       check=True, timeout=20, creationflags=installer.NO_WINDOW)
+        keygen_ok = key.with_suffix('.pub').read_bytes().startswith(b'ssh-ed25519 ')
+    result = {
+        'fastboot': installer.output([fastboot, '--version']).strip(),
+        'ssh': installer.output([ssh, '-V']).strip(),
+        'ssh_keygen_ed25519': keygen_ok,
+        'bundled': getattr(sys, 'frozen', False),
+        'driver_catalogs': sorted(p.name for p in bundled_drivers.rglob('*.cat')) if bundled_drivers else [],
+    }
+    path.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+
+
 if __name__ == '__main__':
+    if len(sys.argv) == 3 and sys.argv[1] == '--toolchain-report':
+        report_toolchain(Path(sys.argv[2]))
+        sys.exit(0)
     window = tk.Tk()
     App(window)
     window.mainloop()
