@@ -24,6 +24,10 @@ CANDIDATES = (
 OUTPUT = 'brcm/brcmfmac4354-sdio.nvidia,mocha.txt'
 
 
+class BoardDataNotFound(ValueError):
+    """No supported candidate was present in this root."""
+
+
 def extract(source, firmware):
     source, firmware = Path(source).resolve(), Path(firmware).resolve()
     if not source.is_dir() or not firmware.is_dir():
@@ -50,7 +54,7 @@ def extract(source, firmware):
             raise ValueError('candidate is not a supported Broadcom board-data file')
         candidates.append(data)
     if not candidates:
-        raise ValueError('device Wi-Fi board data not found in supported locations')
+        raise BoardDataNotFound('device Wi-Fi board data not found in supported locations')
     if len({hashlib.sha256(x).digest() for x in candidates}) != 1:
         raise ValueError('conflicting board-data candidates; no file was selected')
     target = firmware/OUTPUT

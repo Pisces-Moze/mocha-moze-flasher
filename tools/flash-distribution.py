@@ -24,6 +24,7 @@ from ram_archive import personalize
 
 BASE=Path(__file__).resolve().parent
 NO_WINDOW=getattr(subprocess,'CREATE_NO_WINDOW',0)
+WINDOWS_STAGE_BYTES = 1024**2
 
 APP_PROGRESS='''
 from pathlib import Path
@@ -300,6 +301,39 @@ class Transport:
             time.sleep(1)
         raise RuntimeError('RAM Fastboot did not respond. Keep the tablet in RAM USB diagnostics, fix its Windows USB driver, then start again to resume the RAM loader.')
 
+    def transfer_ram_payload(self, path, address, *, chunked):
+        size = path.stat().st_size
+        print(f'Sending {path.name} to RAM ({size / 1024**2:.1f} MiB)...', flush=True)
+        offset = 0
+        crc = 0
+        try:
+            if chunked and size > WINDOWS_STAGE_BYTES:
+                block = self.work / 'fastboot-stage.bin'
+                try:
+                    with path.open('rb') as stream:
+                        while data := stream.read(WINDOWS_STAGE_BYTES):
+                            block.write_bytes(data.ljust(WINDOWS_STAGE_BYTES, b'\0'))
+                            self.fb('stage', str(block), timeout=120)
+                            self.oem(f'cp.b 91000000 {address + offset:x} {len(data):x}')
+                            offset += len(data)
+                            crc = zlib.crc32(data, crc)
+                finally:
+                    block.unlink(missing_ok=True)
+            else:
+                self.fb('stage', str(path), timeout=120)
+                self.oem(f'cp.b 91000000 {address:x} {size:x}')
+                with path.open('rb') as stream:
+                    while data := stream.read(1024**2):
+                        crc = zlib.crc32(data, crc)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            raise RuntimeError(f'RAM transfer failed for {path.name} after {offset}/{size} bytes: {error}. '
+                               'No partition writes were attempted.') from None
+        result = self.oem(f'crc32 {address:x} {size:x}')
+        match = re.findall(r'==>\s*([0-9a-fA-F]{8})', result)
+        if not match or int(match[-1], 16) != crc:
+            raise RuntimeError('RAM CRC mismatch: '+path.name)
+        print(f'{path.name}: RAM transfer verified.', flush=True)
+
     def boot(self,root):
         devices=self.devices()
         if len(devices)!=1 and os.name=='nt':
@@ -331,16 +365,7 @@ class Transport:
         if any(a[1]>b[0] for a,b in zip(ranges,ranges[1:])) or ranges[-1][1]>=0x91000000:
             raise RuntimeError('RAM payload addresses overlap')
         for path,address in payloads:
-            print(f'Sending {path.name} to RAM ({path.stat().st_size / 1024**2:.1f} MiB)...',flush=True)
-            self.fb('stage',str(path),timeout=120)
-            self.oem(f'cp.b 91000000 {address:x} {path.stat().st_size:x}')
-            result=self.oem(f'crc32 {address:x} {path.stat().st_size:x}')
-            with path.open('rb') as stream:
-                crc=0
-                while data:=stream.read(1024*1024):crc=zlib.crc32(data,crc)
-            match=re.findall(r'==>\s*([0-9a-fA-F]{8})',result)
-            if not match or int(match[-1],16)!=crc:raise RuntimeError('RAM CRC mismatch: '+path.name)
-            print(f'{path.name}: RAM transfer verified.',flush=True)
+            self.transfer_ram_payload(path, address, chunked=os.name == 'nt')
         for command in ('setenv verify yes','setenv fdt_high ffffffff','setenv initrd_high ffffffff',
                         'fdt addr 8c000000','fdt resize 10000','setenv bootargs mem=1700M rdinit=/init'):
             self.oem(command)

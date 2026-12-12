@@ -21,6 +21,7 @@ spec=importlib.util.spec_from_file_location('layout',Path(__file__).with_name('g
 layout=importlib.util.module_from_spec(spec);spec.loader.exec_module(layout)
 DISK='/dev/mmcblk0'
 APP='/dev/mmcblk0p26'
+AP1='/dev/mmcblk0p27'
 UDA='/dev/mmcblk0p29'
 STATE=Path('/run/mocha-install-state.json')
 DATA_MOUNT=Path('/mnt/mocha-install-data')
@@ -154,25 +155,43 @@ def capture_wifi(args):
         raise RuntimeError('Existing installer state must be inspected before capturing board data')
     mount=Path('/mnt/mocha-source-app');mount.mkdir(parents=True,exist_ok=True)
     temporary=Path(tempfile.mkdtemp(prefix='mocha-wifi-',dir='/run'))
-    mounted=False
     try:
-        run('mount','-t','ext4','-o','ro,noload',APP,str(mount));mounted=True
         board_spec=importlib.util.spec_from_file_location('board_data',Path(__file__).with_name('extract-board-data.py'))
         board=importlib.util.module_from_spec(board_spec);board_spec.loader.exec_module(board)
-        board.extract(mount,temporary)
+        def extract_partition(device):
+            run('mount', '-t', 'ext4', '-o', 'ro,noload', device, str(mount))
+            try:
+                board.extract(mount, temporary)
+            finally:
+                run('umount', str(mount))
+
+        source = 'APP'
+        try:
+            extract_partition(APP)
+        except board.BoardDataNotFound:
+            geometry = [(p['number'], p['name'], p['start'], p['sectors'])
+                        for p in current['partitions'][-4:-2]]
+            if geometry != DUAL_STOCK[:2]:
+                raise
+            source = 'AP1'
+            try:
+                extract_partition(AP1)
+            except board.BoardDataNotFound:
+                raise RuntimeError('Wi-Fi board data not found in APP or AP1; no partition writes attempted') from None
+            except subprocess.CalledProcessError as error:
+                if error.cmd[0] != 'mount':
+                    raise
+                raise RuntimeError('Wi-Fi board data not found in APP and AP1 could not be mounted read-only; '
+                                   'no partition writes attempted') from None
         data=temporary/'brcm/brcmfmac4354-sdio.nvidia,mocha.txt'
         metadata={'cid':current['cid'],'gpt_sha256':current['gpt_sha256'],
                   'sha256':hashlib.sha256(data.read_bytes()).hexdigest()}
         (temporary/'device.json').write_text(json.dumps(metadata)+'\n')
         (temporary/'device.json').chmod(0o600)
-        run('umount',str(mount));mounted=False
         temporary.rename(WIFI_CAPTURE)
     finally:
-        try:
-            if mounted:run('umount',str(mount))
-        finally:
-            if temporary.exists():shutil.rmtree(temporary)
-    print('TARGET_WIFI_BOARD_DATA_CAPTURED')
+        if temporary.exists():shutil.rmtree(temporary)
+    print(f'TARGET_WIFI_BOARD_DATA_CAPTURED ({source})')
 
 
 def prepare(args):

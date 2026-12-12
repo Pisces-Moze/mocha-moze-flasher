@@ -79,6 +79,55 @@ class ArchiveTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'verification'):
                     ram.captured_wifi(metadata)
 
+    def test_dual_slot_wifi_capture_only_falls_back_when_app_has_no_candidate(self):
+        ram = load('distribution_ram_dual_wifi', 'distribution-ram.py')
+        original = b'sromrev=11\nboardrev=1\nboardtype=2\n'
+        parts = [dict(number=n, name=name, start=start, sectors=count)
+                 for n, name, start, count in ram.DUAL_STOCK]
+        for app_data, ap1_data, error in (
+            (None, original, None),
+            (None, None, 'not found in APP or AP1'),
+            (b'not board data', original, 'not a supported'),
+        ):
+            with self.subTest(app_data=app_data, ap1_data=ap1_data), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                mount = root / 'mounted'
+                temporary = root / 'temporary'
+                temporary.mkdir()
+                current = {'cid': 'device-a', 'gpt_sha256': 'original-gpt', 'partitions': parts}
+                candidate = mount / 'etc/firmware/nvram.txt'
+                mounted = []
+
+                def fake_mount(action, *args):
+                    if action == 'mount':
+                        self.assertEqual(args[:4], ('-t', 'ext4', '-o', 'ro,noload'))
+                        device = args[4]
+                        mounted.append(device)
+                        data = {ram.APP: app_data, ram.AP1: ap1_data}[device]
+                        if data is not None:
+                            candidate.parent.mkdir(parents=True, exist_ok=True)
+                            candidate.write_bytes(data)
+                    else:
+                        self.assertEqual(action, 'umount')
+                        candidate.unlink(missing_ok=True)
+
+                with mock.patch.object(ram, 'WIFI_CAPTURE', root / 'capture'), \
+                     mock.patch.object(ram, 'STATE', root / 'state.json'), \
+                     mock.patch.object(ram, 'Path', side_effect=lambda value:
+                                       mount if value == '/mnt/mocha-source-app' else Path(value)), \
+                     mock.patch.object(ram, 'plan', return_value=current), \
+                     mock.patch.object(ram.tempfile, 'mkdtemp', return_value=str(temporary)), \
+                     mock.patch.object(ram, 'run', side_effect=fake_mount):
+                    if error is None:
+                        ram.capture_wifi(None)
+                        self.assertEqual(ram.captured_wifi(current).read_bytes(), original)
+                    else:
+                        with self.assertRaisesRegex(ValueError if app_data else RuntimeError, error):
+                            ram.capture_wifi(None)
+                        self.assertFalse(ram.WIFI_CAPTURE.exists())
+                    self.assertEqual(mounted, [ram.APP] if app_data else [ram.APP, ram.AP1])
+                    self.assertFalse(temporary.exists())
+
     @unittest.skipUnless(sys.platform == 'linux','RAM installer requires Linux')
     def test_prepare_stops_before_disk_writes_without_target_wifi_data(self):
         ram=load('distribution_ram_prepare','distribution-ram.py')

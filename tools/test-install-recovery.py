@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -125,6 +126,42 @@ class RecoveryStateTests(unittest.TestCase):
         result=load_flash().output([sys.executable,'-c',
                                     "import sys;sys.stderr.buffer.write(b'booting \\xff')"])
         self.assertIn('booting',result)
+
+    def test_chunked_ram_transfer_copies_exact_payload_and_checks_full_crc(self):
+        with scratch() as directory:
+            root = Path(directory)
+            payload = root / 'uImage'
+            payload.write_bytes(b'abcdefghij')
+            transport = self.transport(root / 'work', root / 'recovery')
+            transport.work.mkdir()
+            stages = []
+            transport.fb = mock.Mock(side_effect=lambda _, path, **kw: stages.append(Path(path).read_bytes()))
+            transport.oem = mock.Mock(return_value=f'==> {zlib.crc32(payload.read_bytes()):08x}')
+            with mock.patch.object(self.mod, 'WINDOWS_STAGE_BYTES', 4):
+                transport.transfer_ram_payload(payload, 0x80007fc0, chunked=True)
+            self.assertEqual(stages, [b'abcd', b'efgh', b'ij\0\0'])
+            self.assertEqual(transport.oem.call_args_list, [
+                mock.call('cp.b 91000000 80007fc0 4'),
+                mock.call('cp.b 91000000 80007fc4 4'),
+                mock.call('cp.b 91000000 80007fc8 2'),
+                mock.call('crc32 80007fc0 a'),
+            ])
+            self.assertFalse((transport.work / 'fastboot-stage.bin').exists())
+
+    def test_ram_transfer_timeout_stops_before_copying_the_failed_block(self):
+        with scratch() as directory:
+            root = Path(directory)
+            payload = root / 'uImage'
+            payload.write_bytes(b'abcdefghij')
+            transport = self.transport(root / 'work', root / 'recovery')
+            transport.work.mkdir()
+            transport.fb = mock.Mock(side_effect=[None, subprocess.TimeoutExpired('fastboot.exe', 120)])
+            transport.oem = mock.Mock()
+            with mock.patch.object(self.mod, 'WINDOWS_STAGE_BYTES', 4), \
+                 self.assertRaisesRegex(RuntimeError, 'uImage after 4/10 bytes.*120 seconds'):
+                transport.transfer_ram_payload(payload, 0x80007fc0, chunked=True)
+            transport.oem.assert_called_once_with('cp.b 91000000 80007fc0 4')
+            self.assertFalse((transport.work / 'fastboot-stage.bin').exists())
 
     def test_recovery_files_survive_temporary_workdir_and_use_persistent_paths(self):
         with scratch() as directory:
